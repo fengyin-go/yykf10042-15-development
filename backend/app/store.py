@@ -39,9 +39,34 @@ class Store:
             try:
                 yield
                 db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
+                    "INSERT INTO modules(name, records) VALUES (?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                    (module, json.dumps(records, ensure_ascii=False)),
                 )
+            finally:
+                self.active.reset(token)
+
+    @contextmanager
+    def edit_modules(self, modules):
+        """一个写事务同时快照并提交多个模块的记录。
+
+        通告更正工作流一次操作会同时写送达单、待办、改道单等多个模块，
+        必须在同一个 ``BEGIN IMMEDIATE`` 事务内完成，避免并发批量补送与
+        单笔更正交叉提交时产生重复送达单或回写丢失。
+        """
+        names = list(dict.fromkeys(modules))
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshot = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, "*", snapshot))
+            try:
+                yield snapshot
+                for name, records in snapshot.items():
+                    db.execute(
+                        "INSERT INTO modules(name, records) VALUES (?,?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (name, json.dumps(records, ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -59,6 +84,8 @@ class Store:
         active = self.active.get()
         if active:
             db, current, records = active
+            if current == "*":
+                return records[module]
             return records if module == current else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)

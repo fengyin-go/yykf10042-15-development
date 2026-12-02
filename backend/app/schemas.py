@@ -29,3 +29,5 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 工作流类动作可携带范围/选择参数（如 notice_code、valid_from、voyage_id）。
+    values: dict[str, Any] = Field(default_factory=dict)

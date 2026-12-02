@@ -71,6 +71,79 @@ npm run dev
 | 太阳能板 | `panel` | 太阳能板 | 板体编号、额定功率、清洁日期 |
 | 通信检查 | `commcheck` | 通信检查 | 检查时间、通信设备、信号质量 |
 
+## 通告更正批量补送工作流
+
+在通用资源框架之上，`notice`（航行通告）与 `vessel`（船舶轨迹/船次）之外新增了五个
+领域对象（同一 SQLite 仓库的模块记录，服务见 `backend/app/services/{correction,delivery,detour,slot,todo}.py`，
+领域规则与状态机在 `backend/app/domain/`，专用接口在 `backend/app/routers/workflow.py`）：
+
+| 模块 key | 对象 | 说明 |
+| --- | --- | --- |
+| `correction`（别名 `corrections`/`notice_correction`） | 通告更正 | 更正聚合，持有通告代码（H8）、适用航段（X6）、有效期（08:00–10:00） |
+| `delivery`（别名 `deliveries`/`receipt`/`notice_delivery` 等） | 船次通告送达单 | 按「更正 × 轨迹船次」幂等保留的送达回执，状态 `待签收 → 已签收` |
+| `detour`（别名 `detours`/`route_change` 等） | 改道单 | `待确认 → 已接受 → 已取消`；只有已合法办成（已接受）的改道可取消 |
+| `slot`（别名 `slots`/`x8_slot`/`backup_slot` 等） | X8 备用通行时段 | 申请即 `已占用`，核查通过后 `已通行`，可 `已释放` |
+| `todo`（别名 `todos`/`notice_todo` 等） | 通告待办 | 送达回写台账与原 X6 办理资格（`待处理/处理中/已完成/已撤销`） |
+
+核心业务规则：
+
+- **范围**：补送只覆盖「有效期闭区间内通过适用航段」的船次。`H8` 默认限制 `X6`
+  （`app/domain/rules.py` 的 `NOTICE_SCOPE_RULES`），时间/航段字段支持中英文别名与
+  `08:00-10:00`、`2026-12-02 08:20` 等宽松格式；07:50 与非 X6 航段的轨迹会被排除并给出原因。
+- **按航次保留**：同一船名（如远航号）的两次航行是两条 `vessel` 轨迹记录，送达单按轨迹 id
+  分别生成、分别保存，单号互不相同。
+- **并发幂等**：批量补送与单笔更正并发提交时，所有跨模块写操作在
+  `Store.edit_modules` 的单个 `BEGIN IMMEDIATE` 事务内完成，以 `更正id::轨迹来源v轨迹id`
+  为幂等键；重复提交只保留原送达单（`send_count`/事件可追加），不产生重复待签收。
+- **签收不重开**：送达单已签收后再次发送 H8 或重复签收，只返回原回执
+  （`签收回执号`、`签收时间`、`签收人` 不变）。
+- **回写与改道**：确认签收把送达结果回写到对应「通告送达」待办（`已完成`）；
+  送达单的 `改道确认` 动作同时完成签收、接受关联改道单、更新船舶轨迹改道信息并建立
+  本航次的 X6 资格待办。
+- **X8 备用时段**：航次更正未办结也可先申请并占用 X8 时段；现场核查
+  （`GET /api/correction/slots/{id}/eligibility`）要求
+  `时段已占用 + 改道已接受 + 原 X6 办理资格已实际撤销` 三者同时满足，否则返回
+  `can_use=false` 与阻断原因，`放行通行` 会被拒绝。
+- **X6 待办可继续**：X8 申请、更正发送、旧改单确认并发时不会关闭原 X6 待办；
+  可对其 `继续办理`。已接受的原改道办理 `取消改道` 会把本航次 X6 资格置为 `已撤销`，
+  也可直接对 X6 待办执行 `撤销X6资格`。
+
+专用接口（报文同时兼容扁平字段与 `{"values": {...}}`）：
+
+```text
+GET  /api/correction/state                         全量工作流快照与汇总
+POST /api/correction/scope-preview                只读范围预览（命中/排除及原因）
+POST /api/correction/send                         通告更正发送（批量或单笔）
+POST /api/correction/batch-send | single-send     批量补送 / 单笔发送
+GET  /api/correction/deliveries?status=待签收     送达单列表（可查哪一次还没送到）
+POST /api/correction/deliveries/{id}/sign         确认签收（幂等）
+POST /api/correction/deliveries/{id}/detour-confirm  凭送达单办理改道确认
+POST /api/correction/detours | /detours/{id}/confirm | /detours/{id}/cancel
+POST /api/correction/slots/apply                  申请 X8 备用时段（先占，幂等）
+GET  /api/correction/slots/{id}/eligibility       现场核查结论
+POST /api/correction/slots/{id}/check | /pass | /release
+GET  /api/correction/todos
+POST /api/correction/todos/{id}/continue | /complete | /revoke-x6
+POST /api/notice/{notice_id}/correction-send      通告维度直接发起补送
+POST /api/vessel/{vessel_id}/correction-send     船次维度直接发起单笔更正
+```
+
+同样的动作也可走通用资源接口，例如：
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/notice/1/actions \
+  -H 'Content-Type: application/json' -d '{"action":"批量补送通告更正"}'
+curl -X POST http://127.0.0.1:8000/api/delivery/1/actions \
+  -H 'Content-Type: application/json' -d '{"action":"确认签收","values":{"signer":"远航号大副"}}'
+curl -X POST http://127.0.0.1:8000/api/detour/1/actions \
+  -H 'Content-Type: application/json' -d '{"action":"取消改道"}'
+```
+
+前端工作台新增「更正补送工作台」页面（路由 `/correction-flow`，`frontend/src/views/CorrectionView.vue`），
+提供范围配置、船次登记、送达单签收/改道确认、改道单与 X8 时段、通告待办的一体化操作；
+五个新模块也已登记进 `src/data/modules.ts`，可通过 `/delivery`、`/detour`、`/slot`、`/todo`、
+`/correction` 使用通用工作台。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
